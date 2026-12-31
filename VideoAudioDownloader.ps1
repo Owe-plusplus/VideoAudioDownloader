@@ -132,30 +132,87 @@ $form.Controls.AddRange(@($btnOK, $btnCancel))
 
 # ===== Process and Timer =====
 $script:downloadProcess = $null
+$script:pendingDownload = $null
+$script:processPhase = $null
+$script:keepConsole = $false
+$script:updateMarker = Join-Path $scriptDir "temp_update_exit.txt"
+$script:downloadMarker = Join-Path $scriptDir "temp_download_exit.txt"
+
+function ResetDownloadUi {
+    $progress.Visible = $false
+    $btnOK.Enabled = $true
+    $groupMode.Enabled = $true
+    $groupFormat.Enabled = $radioAudio.Checked -or $radioBoth.Checked
+    $textFilename.Enabled = $true
+    $textURL.Enabled = $true
+    $textURL.Text = ""
+    $textFilename.Text = ""
+    $script:downloadProcess = $null
+    $script:pendingDownload = $null
+    $script:processPhase = $null
+    $script:keepConsole = $false
+}
+
+function StartPendingDownload {
+    if ($script:keepConsole) {
+        Remove-Item $script:downloadMarker -Force -ErrorAction SilentlyContinue
+        if ($script:pendingDownload.Mode -eq "both") {
+            $command = "`"$($script:pendingDownload.BatchFile)`" & echo %errorlevel% > `"$($script:downloadMarker)`""
+        } else {
+            $command = "`"$ytdlpPath`" $($script:pendingDownload.Arguments) & echo %errorlevel% > `"$($script:downloadMarker)`""
+        }
+        $script:downloadProcess = Start-Process -FilePath "cmd.exe" -ArgumentList "/k `"$command`"" -WorkingDirectory $scriptDir -PassThru -WindowStyle Normal
+    } else {
+        if ($script:pendingDownload.Mode -eq "both") {
+            $script:downloadProcess = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$($script:pendingDownload.BatchFile)`"" -WorkingDirectory $scriptDir -PassThru -WindowStyle $script:pendingDownload.WindowStyle
+        } else {
+            $script:downloadProcess = Start-Process -FilePath $ytdlpPath -ArgumentList $script:pendingDownload.Arguments -WorkingDirectory $scriptDir -PassThru -WindowStyle $script:pendingDownload.WindowStyle
+        }
+    }
+    $script:processPhase = "download"
+}
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 
 $timer.Add_Tick({
-    if ($null -ne $script:downloadProcess -and $script:downloadProcess.HasExited) {
-        $timer.Stop()
-        
-        # バッチファイルを削除
-        $batchFile = Join-Path $scriptDir "temp_download.bat"
-        if (Test-Path $batchFile) {
-            Remove-Item $batchFile -Force
+    if ($script:keepConsole) {
+        $marker = if ($script:processPhase -eq "update") { $script:updateMarker } else { $script:downloadMarker }
+        if (-not (Test-Path $marker)) {
+            return
         }
-        
-        $progress.Visible = $false
-        $btnOK.Enabled = $true
-        $groupMode.Enabled = $true
-        $groupFormat.Enabled = $radioAudio.Checked -or $radioBoth.Checked
-        $textFilename.Enabled = $true
-        $textURL.Enabled = $true
-        $textURL.Text = ""
-        $textFilename.Text = ""
-        $script:downloadProcess = $null
+        $exitCode = [int](Get-Content $marker -Raw)
+        Remove-Item $marker -Force
+    } else {
+        if ($null -eq $script:downloadProcess -or -not $script:downloadProcess.HasExited) {
+            return
+        }
+        $exitCode = $script:downloadProcess.ExitCode
+    }
+
+    $timer.Stop()
+
+    if ($script:processPhase -eq "update") {
+        if ($exitCode -ne 0) {
+            [System.Windows.Forms.MessageBox]::Show("yt-dlp update failed (exit code $exitCode). Downloading with the current version.", "Update Warning", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        }
+        StartPendingDownload
+        $timer.Start()
+        return
+    }
+
+    # バッチファイルを削除
+    $batchFile = Join-Path $scriptDir "temp_download.bat"
+    if (Test-Path $batchFile) {
+        Remove-Item $batchFile -Force
+    }
+
+    if ($exitCode -eq 0) {
+        ResetDownloadUi
         [System.Windows.Forms.MessageBox]::Show("Download completed!")
+    } else {
+        ResetDownloadUi
+        [System.Windows.Forms.MessageBox]::Show("Download failed (exit code $exitCode). Check the console output or run with Show Console enabled.", "Download Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 })
 
@@ -183,7 +240,7 @@ $btnOK.Add_Click({
         $NameOpt = "-o `"%(title)s.%(ext)s`""
     }
 
-    $baseArgs = "--js-runtimes node --extractor-args `"youtube:player_client=android`""
+    $baseArgs = "--js-runtimes node"
 
     switch ($Mode) {
         "video" {
@@ -198,18 +255,28 @@ $btnOK.Add_Click({
             $NameOptBat = $NameOpt -replace '%', '%%'
             $audioArgs = "$baseArgs -f `"ba/b`" -x --audio-format $Format --audio-quality 0 $NameOptBat `"$URL`""
             $videoArgs = "$baseArgs -f `"bv*[height<=1080]+ba/b`" $NameOptBat --merge-output-format mp4 `"$URL`""
-            $batchContent = "@echo off`r`nchcp 65001 >nul`r`n`"$ytdlpPath`" $audioArgs`r`n`"$ytdlpPath`" $videoArgs"
+            $batchContent = "@echo off`r`nchcp 65001 >nul`r`n`"$ytdlpPath`" $audioArgs`r`nif errorlevel 1 exit /b 1`r`n`"$ytdlpPath`" $videoArgs"
             $batchFile = Join-Path $scriptDir "temp_download.bat"
             Set-Content -Path $batchFile -Value $batchContent -Encoding UTF8
-            $winStyle = if ($chkShowConsole.Checked) { "Normal" } else { "Hidden" }
-            $script:downloadProcess = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$batchFile`"" -WorkingDirectory $scriptDir -PassThru -WindowStyle $winStyle
-            $timer.Start()
-            return
         }
     }
 
     $winStyle = if ($chkShowConsole.Checked) { "Normal" } else { "Hidden" }
-    $script:downloadProcess = Start-Process -FilePath $ytdlpPath -ArgumentList $arguments -WorkingDirectory $scriptDir -PassThru -WindowStyle $winStyle
+    $script:keepConsole = $chkShowConsole.Checked
+    if ($Mode -eq "both") {
+        $script:pendingDownload = @{ Mode = "both"; BatchFile = $batchFile; WindowStyle = $winStyle }
+    } else {
+        $script:pendingDownload = @{ Mode = $Mode; Arguments = $arguments; WindowStyle = $winStyle }
+    }
+    if ($script:keepConsole) {
+        Remove-Item $script:updateMarker -Force -ErrorAction SilentlyContinue
+        Remove-Item $script:downloadMarker -Force -ErrorAction SilentlyContinue
+        $updateCommand = "`"$ytdlpPath`" -U & echo %errorlevel% > `"$($script:updateMarker)`""
+        $script:downloadProcess = Start-Process -FilePath "cmd.exe" -ArgumentList "/k `"$updateCommand`"" -WorkingDirectory $scriptDir -PassThru -WindowStyle Normal
+    } else {
+        $script:downloadProcess = Start-Process -FilePath $ytdlpPath -ArgumentList "-U" -WorkingDirectory $scriptDir -PassThru -WindowStyle $winStyle
+    }
+    $script:processPhase = "update"
     $timer.Start()
 })
 
@@ -219,12 +286,17 @@ $btnCancel.Add_Click({
         $script:downloadProcess.Kill()
         $script:downloadProcess = $null
         $timer.Stop()
+        $script:pendingDownload = $null
+        $script:processPhase = $null
+        $script:keepConsole = $false
         
         # バッチファイルを削除
         $batchFile = Join-Path $scriptDir "temp_download.bat"
         if (Test-Path $batchFile) {
             Remove-Item $batchFile -Force
         }
+        Remove-Item $script:updateMarker -Force -ErrorAction SilentlyContinue
+        Remove-Item $script:downloadMarker -Force -ErrorAction SilentlyContinue
         
         $progress.Visible = $false
         $btnOK.Enabled = $true
